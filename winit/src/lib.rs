@@ -1426,7 +1426,8 @@ async fn run_instance<P>(
                             core::event::wayland::Event::RequestResize,
                         ),
                     ));
-
+                    
+                    let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
@@ -1437,7 +1438,7 @@ async fn run_instance<P>(
                             &mut clipboard,
                             &mut messages,
                         );
-                    let mut needs_redraw = !messages.is_empty();
+                    let mut needs_redraw = messages.len() > message_count;
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
