@@ -273,17 +273,19 @@ where
             let layout = layouts.next()?;
             let overlay = element.as_overlay_mut();
 
-            Some(
-                overlay
-                    .overlay(layout, renderer)
-                    .zip(layouts.next())
-                    .and_then(|(mut overlay, layout)| {
-                        recurse(&mut overlay, layout, cursor, renderer)
-                    })
-                    .unwrap_or_else(|| {
-                        overlay.mouse_interaction(layout, cursor, renderer)
-                    }),
-            )
+            // The nested overlay decides only where it has an interaction
+            // everywhere else this overlay does.
+            let nested = overlay
+                .overlay(layout, renderer)
+                .zip(layouts.next())
+                .and_then(|(mut overlay, layout)| {
+                    recurse(&mut overlay, layout, cursor, renderer)
+                })
+                .filter(|interaction| *interaction != mouse::Interaction::None);
+
+            Some(nested.unwrap_or_else(|| {
+                overlay.mouse_interaction(layout, cursor, renderer)
+            }))
         }
 
         recurse(&mut self.overlay, layout, cursor, renderer).unwrap_or_default()
