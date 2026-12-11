@@ -36,6 +36,7 @@ use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::touch;
 use crate::core::widget::Id;
+use crate::core::widget::operation::{self, Operation};
 use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
 use crate::core::{
@@ -205,6 +206,12 @@ where
         self
     }
 
+    /// Sets the [`Id`] of the [`Slider`].
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = id;
+        self
+    }
+
     /// Sets the width of the [`Slider`].
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
@@ -348,8 +355,18 @@ where
     ) {
         let state = tree.state.downcast_mut::<State>();
 
+        if state.take_redraw() {
+            shell.request_redraw();
+        }
+
         let mut update = || {
             let current_value = self.value;
+            let steps = Steps {
+                step: self.step,
+                shift_step: self.shift_step,
+                range: &self.range,
+                shift: state.keyboard_modifiers.shift(),
+            };
 
             self.handle_width = self.handle_width.min(layout.bounds().width);
             self.handle_height = self.handle_height.min(layout.bounds().height);
@@ -366,12 +383,7 @@ where
                 } else if cursor_position.x >= bounds.x + bounds.width {
                     Some(*self.range.end())
                 } else {
-                    let step = if state.keyboard_modifiers.shift() {
-                        self.shift_step.unwrap_or(self.step)
-                    } else {
-                        self.step
-                    }
-                    .into();
+                    let step = steps.amount();
 
                     let start = (*self.range.start()).into();
                     let end = (*self.range.end()).into();
@@ -386,47 +398,15 @@ where
                 }
             };
 
-            let increment = |value: T| -> Option<T> {
-                let step = if state.keyboard_modifiers.shift() {
-                    self.shift_step.unwrap_or(self.step)
-                } else {
-                    self.step
-                }
-                .into();
-
-                let steps = (value.into() / step).round();
-                let new_value = step * (steps + 1.0);
-
-                if new_value > (*self.range.end()).into() {
-                    return Some(*self.range.end());
-                }
-
-                T::from_f64(new_value)
-            };
-
-            let decrement = |value: T| -> Option<T> {
-                let step = if state.keyboard_modifiers.shift() {
-                    self.shift_step.unwrap_or(self.step)
-                } else {
-                    self.step
-                }
-                .into();
-
-                let steps = (value.into() / step).round();
-                let new_value = step * (steps - 1.0);
-
-                if new_value < (*self.range.start()).into() {
-                    return Some(*self.range.start());
-                }
-
-                T::from_f64(new_value)
-            };
-
-            let change = |new_value: T| {
+            let change = |new_value: T| -> bool {
                 if (self.value.into() - new_value.into()).abs() > f64::EPSILON {
                     shell.publish((self.on_change)(new_value));
 
                     self.value = new_value;
+
+                    true
+                } else {
+                    false
                 }
             };
 
@@ -492,9 +472,9 @@ where
                         };
 
                         if *delta < 0.0 {
-                            let _ = decrement(current_value).map(change);
+                            let _ = steps.decrement(current_value).map(change);
                         } else {
-                            let _ = increment(current_value).map(change);
+                            let _ = steps.increment(current_value).map(change);
                         }
 
                         shell.capture_event();
@@ -503,18 +483,32 @@ where
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key, ..
                 }) => {
-                    if cursor.is_over(layout.bounds()) {
-                        match key {
-                            Key::Named(key::Named::ArrowUp) => {
-                                let _ = increment(current_value).map(change);
-                                shell.capture_event();
-                            }
-                            Key::Named(key::Named::ArrowDown) => {
-                                let _ = decrement(current_value).map(change);
-                                shell.capture_event();
-                            }
-                            _ => (),
+                    if let Key::Named(named) = key {
+                        let capture = press(
+                            state,
+                            *named,
+                            cursor.is_over(layout.bounds()),
+                            Axis::Horizontal,
+                            |direction| {
+                                steps
+                                    .step(current_value, direction)
+                                    .is_some_and(change)
+                            },
+                        );
+
+                        if capture {
+                            shell.capture_event();
                         }
+                    }
+                }
+                Event::Keyboard(keyboard::Event::KeyReleased {
+                    key, ..
+                }) => {
+                    if let Key::Named(named) = key
+                        && release(state, *named)
+                        && let Some(on_release) = self.on_release.clone()
+                    {
+                        shell.publish(on_release);
                     }
                 }
                 Event::Keyboard(keyboard::Event::ModifiersChanged(
@@ -530,6 +524,8 @@ where
 
         let current_status = if state.is_dragging {
             Status::Dragged
+        } else if state.focused {
+            Status::Focused
         } else if cursor.is_over(layout.bounds()) {
             Status::Hovered
         } else {
@@ -541,6 +537,21 @@ where
         } else if self.status.is_some_and(|status| status != current_status) {
             shell.request_redraw();
         }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operate(
+            &self.id,
+            layout.bounds(),
+            tree.state.downcast_mut::<State>(),
+            operation,
+        );
     }
 
     fn draw(
@@ -561,6 +572,8 @@ where
 
         let style =
             theme.style(&self.class, self.status.unwrap_or(Status::Active));
+
+        draw_outline(renderer, layout.bounds(), style.outline);
 
         let (mut handle_width, mut handle_height, handle_border_radius) =
             match style.handle.shape {
@@ -795,10 +808,190 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Axis {
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct State {
-    is_dragging: bool,
-    keyboard_modifiers: keyboard::Modifiers,
+pub(crate) struct State {
+    pub(crate) is_dragging: bool,
+    pub(crate) keyboard_modifiers: keyboard::Modifiers,
+    pub(crate) focused: bool,
+    pub(crate) needs_redraw: bool,
+    pub(crate) keyboard_active: Option<key::Named>,
+}
+
+impl State {
+    pub(crate) fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.needs_redraw)
+    }
+}
+
+impl operation::Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.needs_redraw |= !self.focused;
+        self.focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.needs_redraw |= self.focused;
+        self.keyboard_active = None;
+        self.focused = false;
+    }
+}
+
+pub(crate) struct Steps<'a, T> {
+    pub(crate) step: T,
+    pub(crate) shift_step: Option<T>,
+    pub(crate) range: &'a RangeInclusive<T>,
+    pub(crate) shift: bool,
+}
+
+impl<T> Steps<'_, T>
+where
+    T: Copy + Into<f64> + num_traits::FromPrimitive,
+{
+    pub(crate) fn amount(&self) -> f64 {
+        let step = if self.shift {
+            self.shift_step.unwrap_or(self.step)
+        } else {
+            self.step
+        };
+
+        step.into()
+    }
+
+    pub(crate) fn increment(&self, value: T) -> Option<T> {
+        let step = self.amount();
+
+        let steps = (value.into() / step).round();
+        let new_value = step * (steps + 1.0);
+
+        if new_value > (*self.range.end()).into() {
+            return Some(*self.range.end());
+        }
+
+        T::from_f64(new_value)
+    }
+
+    pub(crate) fn decrement(&self, value: T) -> Option<T> {
+        let step = self.amount();
+
+        let steps = (value.into() / step).round();
+        let new_value = step * (steps - 1.0);
+
+        if new_value < (*self.range.start()).into() {
+            return Some(*self.range.start());
+        }
+
+        T::from_f64(new_value)
+    }
+
+    pub(crate) fn step(&self, value: T, direction: i8) -> Option<T> {
+        let amount = self.amount();
+
+        let start = (*self.range.start()).into();
+        let end = (*self.range.end()).into();
+
+        let new_value = (value.into() + f64::from(direction) * amount)
+            .min(end)
+            .max(start);
+
+        T::from_f64(new_value)
+    }
+}
+
+pub(crate) fn press(
+    state: &mut State,
+    named: key::Named,
+    hovered: bool,
+    axis: Axis,
+    change: impl FnOnce(i8) -> bool,
+) -> bool {
+    let direction = direction(named, state.focused, hovered, axis);
+
+    if direction == 0 {
+        return false;
+    }
+
+    let capture = state.keyboard_active.is_some();
+
+    if state.keyboard_active.is_none_or(|active| active == named)
+        && change(direction)
+    {
+        state.keyboard_active = Some(named);
+        return true;
+    }
+
+    capture
+}
+
+pub(crate) fn release(state: &mut State, named: key::Named) -> bool {
+    if state.keyboard_active == Some(named) {
+        state.keyboard_active = None;
+
+        true
+    } else {
+        false
+    }
+}
+
+fn direction(
+    named: key::Named,
+    focused: bool,
+    hovered: bool,
+    axis: Axis,
+) -> i8 {
+    if focused {
+        match (axis, named) {
+            (Axis::Horizontal, key::Named::ArrowRight)
+            | (Axis::Vertical, key::Named::ArrowUp) => 1,
+            (Axis::Horizontal, key::Named::ArrowLeft)
+            | (Axis::Vertical, key::Named::ArrowDown) => -1,
+            _ => 0,
+        }
+    } else if hovered {
+        match named {
+            key::Named::ArrowUp | key::Named::ArrowRight => 1,
+            key::Named::ArrowDown | key::Named::ArrowLeft => -1,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+pub(crate) fn draw_outline<Renderer: crate::core::Renderer>(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    border: Border,
+) {
+    if border.width > 0.0 {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border,
+                ..renderer::Quad::default()
+            },
+            Color::TRANSPARENT,
+        );
+    }
+}
+
+pub(crate) fn operate(
+    id: &Id,
+    bounds: Rectangle,
+    state: &mut State,
+    operation: &mut dyn operation::Operation,
+) {
+    operation.container(None, bounds);
+    operation.focusable(Some(id), bounds, state);
 }
 
 /// The possible status of a [`Slider`].
@@ -810,6 +1003,8 @@ pub enum Status {
     Hovered,
     /// The [`Slider`] is being dragged.
     Dragged,
+    /// The [`Slider`] has keyboard focus.
+    Focused,
 }
 
 /// The appearance of a slider.
@@ -821,6 +1016,8 @@ pub struct Style {
     pub handle: Handle,
     /// The appearance of breakpoints.
     pub breakpoint: Breakpoint,
+    /// The outline of the slider, drawn while it has keyboard focus.
+    pub outline: Border,
 }
 
 /// The appearance of slider breakpoints.
@@ -934,6 +1131,7 @@ pub fn default(theme: &Theme, status: Status) -> Style {
         Status::Active => palette.primary.base.color,
         Status::Hovered => palette.primary.strong.color,
         Status::Dragged => palette.primary.weak.color,
+        Status::Focused => palette.primary.base.color,
     };
 
     Style {
@@ -955,5 +1153,6 @@ pub fn default(theme: &Theme, status: Status) -> Style {
         breakpoint: Breakpoint {
             color: palette.background.weak.text,
         },
+        outline: Border::default(),
     }
 }

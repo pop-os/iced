@@ -35,13 +35,19 @@ pub use crate::slider::{
     default,
 };
 
+use crate::slider::{
+    Axis, State, Steps, draw_outline, operate, press, release,
+};
+
 use crate::core::border::Border;
 use crate::core::keyboard;
-use crate::core::keyboard::key::{self, Key};
+use crate::core::keyboard::key::Key;
 use crate::core::layout::{self, Layout};
 use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::touch;
+use crate::core::widget::Id;
+use crate::core::widget::operation::Operation;
 use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
 use crate::core::{
@@ -100,6 +106,7 @@ where
     height: Length,
     class: Theme::Class<'a>,
     status: Option<Status>,
+    id: Id,
 }
 
 impl<'a, T, Message, Theme> VerticalSlider<'a, T, Message, Theme>
@@ -147,6 +154,7 @@ where
             height: Length::Fill,
             class: Theme::default(),
             status: None,
+            id: Id::unique(),
         }
     }
 
@@ -166,6 +174,12 @@ where
     /// the default on_change message could create too many events.
     pub fn on_release(mut self, on_release: Message) -> Self {
         self.on_release = Some(on_release);
+        self
+    }
+
+    /// Sets the [`Id`] of the [`VerticalSlider`].
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = id;
         self
     }
 
@@ -258,8 +272,19 @@ where
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+
+        if state.take_redraw() {
+            shell.request_redraw();
+        }
+
         let is_dragging = state.is_dragging;
         let current_value = self.value;
+        let steps = Steps {
+            step: self.step,
+            shift_step: self.shift_step,
+            range: &self.range,
+            shift: state.keyboard_modifiers.shift(),
+        };
 
         let locate = |cursor_position: Point| -> Option<T> {
             let bounds = layout.bounds();
@@ -269,12 +294,7 @@ where
             } else if cursor_position.y <= bounds.y {
                 Some(*self.range.end())
             } else {
-                let step = if state.keyboard_modifiers.shift() {
-                    self.shift_step.unwrap_or(self.step)
-                } else {
-                    self.step
-                }
-                .into();
+                let step = steps.amount();
 
                 let start = (*self.range.start()).into();
                 let end = (*self.range.end()).into();
@@ -290,47 +310,15 @@ where
             }
         };
 
-        let increment = |value: T| -> Option<T> {
-            let step = if state.keyboard_modifiers.shift() {
-                self.shift_step.unwrap_or(self.step)
-            } else {
-                self.step
-            }
-            .into();
-
-            let steps = (value.into() / step).round();
-            let new_value = step * (steps + 1.0);
-
-            if new_value > (*self.range.end()).into() {
-                return Some(*self.range.end());
-            }
-
-            T::from_f64(new_value)
-        };
-
-        let decrement = |value: T| -> Option<T> {
-            let step = if state.keyboard_modifiers.shift() {
-                self.shift_step.unwrap_or(self.step)
-            } else {
-                self.step
-            }
-            .into();
-
-            let steps = (value.into() / step).round();
-            let new_value = step * (steps - 1.0);
-
-            if new_value < (*self.range.start()).into() {
-                return Some(*self.range.start());
-            }
-
-            T::from_f64(new_value)
-        };
-
-        let change = |new_value: T| {
+        let change = |new_value: T| -> bool {
             if (self.value.into() - new_value.into()).abs() > f64::EPSILON {
                 shell.publish((self.on_change)(new_value));
 
                 self.value = new_value;
+
+                true
+            } else {
+                false
             }
         };
 
@@ -369,9 +357,8 @@ where
             | Event::Touch(touch::Event::FingerMoved { .. }) => {
                 if is_dragging {
                     let position = cursor.land().position();
-                    let outside = position.is_none_or(|position| {
-                        !viewport.contains(position)
-                    });
+                    let outside = position
+                        .is_none_or(|position| !viewport.contains(position));
 
                     if outside {
                         if let Some(on_release) = self.on_release.clone() {
@@ -394,27 +381,39 @@ where
                     };
 
                     if delta < 0.0 {
-                        let _ = decrement(current_value).map(change);
+                        let _ = steps.decrement(current_value).map(change);
                     } else {
-                        let _ = increment(current_value).map(change);
+                        let _ = steps.increment(current_value).map(change);
                     }
 
                     shell.capture_event();
                 }
             }
             Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
-                if cursor.is_over(layout.bounds()) {
-                    match key {
-                        Key::Named(key::Named::ArrowUp) => {
-                            let _ = increment(current_value).map(change);
-                            shell.capture_event();
-                        }
-                        Key::Named(key::Named::ArrowDown) => {
-                            let _ = decrement(current_value).map(change);
-                            shell.capture_event();
-                        }
-                        _ => (),
+                if let Key::Named(named) = key {
+                    let capture = press(
+                        state,
+                        *named,
+                        cursor.is_over(layout.bounds()),
+                        Axis::Vertical,
+                        |direction| {
+                            steps
+                                .step(current_value, direction)
+                                .is_some_and(change)
+                        },
+                    );
+
+                    if capture {
+                        shell.capture_event();
                     }
+                }
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
+                if let Key::Named(named) = key
+                    && release(state, *named)
+                    && let Some(on_release) = self.on_release.clone()
+                {
+                    shell.publish(on_release);
                 }
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
@@ -425,6 +424,8 @@ where
 
         let current_status = if state.is_dragging {
             Status::Dragged
+        } else if state.focused {
+            Status::Focused
         } else if cursor.is_over(layout.bounds()) {
             Status::Hovered
         } else {
@@ -436,6 +437,21 @@ where
         } else if self.status.is_some_and(|status| status != current_status) {
             shell.request_redraw();
         }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operate(
+            &self.id,
+            layout.bounds(),
+            tree.state.downcast_mut::<State>(),
+            operation,
+        );
     }
 
     fn draw(
@@ -452,6 +468,8 @@ where
 
         let style =
             theme.style(&self.class, self.status.unwrap_or(Status::Active));
+
+        draw_outline(renderer, bounds, style.outline);
 
         let (handle_width, handle_height, handle_border_radius) =
             match style.handle.shape {
@@ -572,10 +590,4 @@ where
     ) -> Element<'a, Message, Theme, Renderer> {
         Element::new(slider)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct State {
-    is_dragging: bool,
-    keyboard_modifiers: keyboard::Modifiers,
 }
