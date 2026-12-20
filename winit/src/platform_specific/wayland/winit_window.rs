@@ -78,6 +78,7 @@ impl winit::window::Window for SctkWinitWindow {
     fn pre_present_notify(&self) {
         let surface = self.surface.wl_surface();
         _ = surface.frame(&self.queue_handle, surface.clone());
+        self.common.lock().unwrap().fit_corner_radius();
     }
 
     fn set_cursor(&self, cursor: winit_core::cursor::Cursor) {
