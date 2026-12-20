@@ -32,7 +32,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     convert::Infallible,
     fmt::Debug,
-    sync::{Arc, Mutex, atomic::AtomicU32},
+    sync::{Arc, Mutex, Weak, atomic::AtomicU32},
     time::Duration,
 };
 use wayland_backend::client::ObjectId;
@@ -277,6 +277,11 @@ pub struct Common {
     pub(crate) size: LogicalSize<u32>,
     pub(crate) requested_size: (Option<u32>, Option<u32>),
     pub(crate) wp_viewport: Option<WpViewport>,
+    pub(crate) corner_radius: Option<(
+        Weak<CornerRadiusWrapper>,
+        CornerRadius,
+        Option<CornerRadius>,
+    )>,
 }
 
 impl Default for Common {
@@ -289,6 +294,7 @@ impl Default for Common {
             size: LogicalSize::new(1, 1),
             requested_size: (None, None),
             wp_viewport: None,
+            corner_radius: None,
         }
     }
 }
@@ -299,6 +305,40 @@ impl From<LogicalSize<u32>> for Common {
             size: value,
             ..Default::default()
         }
+    }
+}
+
+impl Common {
+    pub(crate) fn fit_corner_radius(&mut self) {
+        let half = self.size.width.min(self.size.height) / 2;
+        let Some((object, radius, sent)) = self.corner_radius.as_mut() else {
+            return;
+        };
+        let fitted = CornerRadius {
+            top_left: radius.top_left.min(half),
+            top_right: radius.top_right.min(half),
+            bottom_left: radius.bottom_left.min(half),
+            bottom_right: radius.bottom_right.min(half),
+        };
+        if *sent == Some(fitted) {
+            return;
+        }
+        match object.upgrade().as_deref() {
+            Some(CornerRadiusWrapper::Xdg(object)) => object.set_radius(
+                fitted.top_left,
+                fitted.top_right,
+                fitted.bottom_right,
+                fitted.bottom_left,
+            ),
+            Some(CornerRadiusWrapper::Wlr(object)) => object.set_radius(
+                fitted.top_left,
+                fitted.top_right,
+                fitted.bottom_right,
+                fitted.bottom_left,
+            ),
+            None => return,
+        }
+        *sent = Some(fitted);
     }
 }
 
@@ -1837,6 +1877,10 @@ impl SctkState {
                                 };
                                 old.1 = None;
                             }
+                        }
+                        let common = self.popmgr.popup_id_mut(id).map(|p| p.common.clone()).or_else(|| self.layer_surfaces.iter().find(|l| l.id == id).map(|l| l.common.clone()));
+                        if let Some(common) = common {
+                            common.lock().unwrap().corner_radius = v.zip(self.corner_radii.get(&id)).map(|(radius, (object, _))| (Arc::downgrade(&object.0), radius, None));
                         }
                     } else {
                         if let Some(v) = v {
