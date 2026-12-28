@@ -63,74 +63,49 @@ impl Tree {
         &mut self,
     ) -> HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)> {
         let mut named = HashMap::new();
-        struct Visit {
-            parent: Cow<'static, str>,
-            index: usize,
-            visited: bool,
-        }
-        // tree traversal to find all named widgets
-        // and keep their state and children
-        let mut stack = vec![(self, None)];
-        while let Some((tree, visit)) = stack.pop() {
-            if let Some(Id(Internal::Custom(_, n))) = tree.id.clone() {
-                let state = mem::replace(&mut tree.state, State::None);
-                let children_count = tree.children.len();
-                let children =
-                    tree.children.iter_mut().enumerate().rev().map(|(i, c)| {
-                        if matches!(c.id, Some(Id(Internal::Custom(_, _)))) {
-                            (c, None)
-                        } else {
-                            (
-                                c,
-                                Some(Visit {
-                                    index: i,
-                                    parent: n.clone(),
-                                    visited: false,
-                                }),
-                            )
-                        }
-                    });
-                _ = named.insert(
-                    n.clone(),
-                    (state, Vec::with_capacity(children_count)),
-                );
-                stack.extend(children);
-            } else if let Some(visit) = visit {
-                if visit.visited {
-                    named.get_mut(&visit.parent).unwrap().1.push((
-                        visit.index,
-                        mem::replace(
-                            tree,
-                            Tree {
-                                id: tree.id.clone(),
-                                tag: tree.tag,
-                                ..Tree::empty()
-                            },
-                        ),
-                    ));
-                } else {
-                    let ptr = tree as *mut Tree;
+        Self::take_all_named_into(self, &mut named);
+        named
+    }
 
-                    stack.push((
-                        // TODO remove this unsafe block
-                        #[allow(unsafe_code)]
-                        // SAFETY: when the reference is finally accessed, all the children references will have been processed first.
-                        unsafe {
-                            ptr.as_mut().unwrap()
+    fn take_all_named_into(
+        tree: &mut Tree,
+        named: &mut HashMap<Cow<'static, str>, (State, Vec<(usize, Tree)>)>,
+    ) {
+        let name = match &tree.id {
+            Some(Id(Internal::Custom(_, name))) => Some(name.clone()),
+            _ => None,
+        };
+
+        if let Some(name) = name {
+            let state = mem::replace(&mut tree.state, State::None);
+            let mut children = Vec::with_capacity(tree.children.len());
+
+            for (index, child) in tree.children.iter_mut().enumerate() {
+                let is_named =
+                    matches!(&child.id, Some(Id(Internal::Custom(_, _))));
+
+                Self::take_all_named_into(child, named);
+
+                if !is_named {
+                    let removed = mem::replace(
+                        child,
+                        Tree {
+                            id: child.id.clone(),
+                            tag: child.tag,
+                            ..Tree::empty()
                         },
-                        Some(Visit {
-                            visited: true,
-                            ..visit
-                        }),
-                    ));
-                    stack.extend(tree.children.iter_mut().map(|c| (c, None)));
+                    );
+
+                    children.push((index, removed));
                 }
-            } else {
-                stack.extend(tree.children.iter_mut().map(|s| (s, None)));
+            }
+
+            _ = named.insert(name, (state, children));
+        } else {
+            for child in tree.children.iter_mut() {
+                Self::take_all_named_into(child, named);
             }
         }
-
-        named
     }
 
     /// Finds a widget state in the tree by its id.
