@@ -1570,6 +1570,10 @@ async fn run_instance<P>(
                         }
                     }
 
+                    if !messages.is_empty() || !events.is_empty() {
+                        proxy.raw.wake_up();
+                    }
+
                     platform_specific_handler.retain_subsurfaces(|id| {
                         window_manager.get(id).is_some()
                             || dnd_surface_id == Some(id)
