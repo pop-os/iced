@@ -116,6 +116,7 @@ use wayland_protocols::{
             zwp_keyboard_shortcuts_inhibit_manager_v1,
             zwp_keyboard_shortcuts_inhibitor_v1,
         },
+        pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1,
         text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3,
         viewporter::client::wp_viewport::WpViewport,
     },
@@ -140,6 +141,7 @@ pub(crate) struct SctkSeat {
     pub(crate) ptr: Option<ThemedPointer>,
     pub(crate) ptr_focus: Option<WlSurface>,
     pub(crate) last_ptr_press: Option<(u32, u32, u32)>, // (time, button, serial)
+    pub(crate) last_ptr_enter: Option<u32>,
     pub(crate) touch: Option<WlTouch>,
     pub(crate) last_touch_down: Option<(u32, i32, u32)>, // (time, point, serial)
     pub(crate) _modifiers: Modifiers,
@@ -513,6 +515,9 @@ pub struct SctkState {
     pub(crate) xdg_shell_state: XdgShell,
     pub(crate) layer_shell: Option<LayerShell>,
     pub(crate) activation_state: Option<ActivationState>,
+    pub(crate) pointer_warp_manager: Option<
+        wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1,
+    >,
     pub(crate) session_lock_state: SessionLockState,
     pub(crate) session_lock: Option<SessionLock>,
     pub(crate) id_map: HashMap<ObjectId, core::window::Id>,
@@ -1891,6 +1896,109 @@ impl SctkState {
                     }
                 }
             }
+            Action::WarpPointer { surface: id, position } => {
+                if !position.x.is_finite() || !position.y.is_finite() {
+                    return Ok(());
+                }
+
+                let Some(manager) = self.pointer_warp_manager.as_ref() else {
+                    return Ok(());
+                };
+
+                let surface_and_size = self
+                    .windows
+                    .iter()
+                    .find(|window| window.id == id)
+                    .map(|window| {
+                        let size = window
+                            .window
+                            .surface_size()
+                            .cast::<f64>()
+                            .to_logical(window.window.scale_factor());
+                        (
+                            window.wl_surface(&self.connection),
+                            size.width,
+                            size.height,
+                        )
+                    })
+                    .or_else(|| {
+                        self.layer_surfaces
+                            .iter()
+                            .find(|layer| layer.id == id)
+                            .map(|layer| {
+                                let common = layer.common.lock().unwrap();
+                                (
+                                    layer.surface.wl_surface().clone(),
+                                    f64::from(common.size.width),
+                                    f64::from(common.size.height),
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        self.popmgr.popup_id(id).map(|popup| {
+                            let common = popup.common.lock().unwrap();
+                            (
+                                popup.popup.wl_surface().clone(),
+                                f64::from(common.size.width),
+                                f64::from(common.size.height),
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        self.lock_surfaces
+                            .iter()
+                            .find(|surface| surface.id == id)
+                            .map(|surface| {
+                                let common = surface.common.lock().unwrap();
+                                (
+                                    surface.session_lock_surface.wl_surface().clone(),
+                                    f64::from(common.size.width),
+                                    f64::from(common.size.height),
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        self.subsurfaces
+                            .iter()
+                            .find(|subsurface| subsurface.id == id)
+                            .map(|subsurface| {
+                                let common = subsurface.common.lock().unwrap();
+                                (
+                                    subsurface.instance.wl_surface.clone(),
+                                    f64::from(common.size.width),
+                                    f64::from(common.size.height),
+                                )
+                            })
+                    });
+                let Some((surface, width, height)) = surface_and_size else {
+                    return Ok(());
+                };
+
+                let (x, y) = (f64::from(position.x), f64::from(position.y));
+                if !width.is_finite()
+                    || !height.is_finite()
+                    || x < 0.0
+                    || y < 0.0
+                    || x > width
+                    || y > height
+                {
+                    return Ok(());
+                }
+
+                let Some((pointer, serial)) = self.seats.first().and_then(|seat| {
+                    Some((seat.ptr.as_ref()?.pointer(), seat.last_ptr_enter?))
+                }) else {
+                    return Ok(());
+                };
+
+                manager.warp_pointer(
+                    &surface,
+                    pointer,
+                    x,
+                    y,
+                    serial,
+                );
+            }
             Action::BlurSurface(id, rectangles) => {
                 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
 
@@ -2289,4 +2397,5 @@ pub(crate) fn send_event(
 
 delegate_noop!(SctkState: ignore WlSubsurface);
 delegate_noop!(SctkState: ignore WlRegion);
+delegate_noop!(SctkState: WpPointerWarpV1);
 delegate_noop!(SctkState: CosmicSessionLockLayerManagerV1);

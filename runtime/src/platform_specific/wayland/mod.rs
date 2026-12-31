@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 
-use iced_core::{Rectangle, window::Id};
+use iced_core::{Point, Rectangle, window::Id};
 
 /// activation Actions
 pub mod activation;
@@ -37,6 +37,8 @@ pub enum Action {
     RoundedCorners(iced_core::window::Id, Option<CornerRadius>),
     /// Blur effect for a surface
     BlurSurface(Id, Option<Vec<Rectangle>>),
+    /// Request to reposition the pointer within a surface
+    WarpPointer { surface: Id, position: Point },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -76,6 +78,11 @@ impl Debug for Action {
                 .debug_tuple("BlurSurface")
                 .field(id)
                 .field(rectangles)
+                .finish(),
+            Action::WarpPointer { surface, position } => f
+                .debug_struct("WarpPointer")
+                .field("surface", surface)
+                .field("position", position)
                 .finish(),
         }
     }
