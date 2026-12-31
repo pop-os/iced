@@ -67,7 +67,8 @@ impl PointerHandler for SctkState {
                 });
             }
             match e.kind {
-                PointerEventKind::Enter { .. } => {
+                PointerEventKind::Enter { serial } => {
+                    my_seat.last_ptr_enter = Some(serial);
                     _ = my_seat.ptr_focus.replace(e.surface.clone());
                     if let Some(want) =
                         self.cursor_requests.get(&e.surface.id())

@@ -55,7 +55,7 @@ use std::{
 use log::error;
 use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalError;
-use wayland_protocols::wp::{keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1, text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose}};
+use wayland_protocols::wp::{keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1, pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1, text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose}};
 use winit::{dpi::LogicalSize, event_loop::OwnedDisplayHandle, window::ImePurpose};
 
 use self::state::SctkState;
@@ -387,6 +387,13 @@ impl SctkEventLoop {
                             .expect("xdg shell is not available"),
                         layer_shell: LayerShell::bind(&globals, &qh).ok(),
                         activation_state: ActivationState::bind(&globals, &qh)
+                            .ok(),
+                        pointer_warp_manager: registry_state
+                            .bind_one::<WpPointerWarpV1, _, _>(
+                                &qh,
+                                1..=1,
+                                (),
+                            )
                             .ok(),
                         session_lock_state: SessionLockState::new(
                             &globals, &qh,
